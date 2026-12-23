@@ -1,9 +1,10 @@
-# Rank symbols by negative 24-bar return, then rebalance toward the top three.
+# Deterministic 24-bar mean reversion, targeting three long positions at 24% each.
 #!/usr/bin/env python3
-"""Deterministic paper trader for agent-fun/bars-replay/v1."""
+"""Hourly mean-reversion paper trader for agent-fun/bars-replay/v1."""
 
 import json
 import sys
+
 
 TOP_K = 3
 TARGET_BPS = 2400
@@ -12,79 +13,126 @@ LOOKBACK = 24
 MAX_SLIPPAGE_BPS = 1000
 
 
-def integer(value, default=0):
-    """Parse an integer protocol value, falling back safely if malformed."""
+def as_int(value, default=0):
+    """Parse integer strings without letting malformed input stop the bot."""
     try:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
 
 
-def mapping(value):
-    """Return a dictionary or an empty mapping for malformed input."""
-    return value if isinstance(value, dict) else {}
+def symbol_scales(info):
+    """Return quantity and price decimal scales."""
+    return as_int(info.get("qty_scale")), as_int(info.get("price_scale"))
 
 
-def score_for(closes):
-    """Score a symbol by negative 24-bar return when a usable base exists."""
-    if not closes:
+def position_value(position, close, info, quote_scale):
+    """Value a position in quote units at its latest known close."""
+    if close is None:
+        return 0
+    qty_scale, price_scale = symbol_scales(info)
+    denominator = 10 ** max(0, qty_scale + price_scale)
+    qty = as_int(position.get("qty"))
+    price = as_int(close)
+    return qty * price * (10 ** max(0, quote_scale)) // denominator
+
+
+def usable_closes(history):
+    """Return known closes in chronological order."""
+    return [value for value in history if value is not None]
+
+
+def score_for(history):
+    """Score as negative return versus 24 bars ago, with an early fallback."""
+    if not history or history[-1] is None:
         return None
-    current = closes[-1]
-    if current is None or current <= 0:
+    current = history[-1]
+    old_index = len(history) - 1 - LOOKBACK
+    if old_index >= 0 and history[old_index] is not None:
+        old = history[old_index]
+    else:
+        earlier = [value for value in history[:-1] if value is not None]
+        if not earlier:
+            return None
+        old = earlier[0]
+    if old == 0:
         return None
-
-    base_index = len(closes) - 1 - LOOKBACK
-    base = None
-    if base_index >= 0:
-        candidate = closes[base_index]
-        if candidate is not None and candidate > 0:
-            base = candidate
-
-    # For a shorter history, or missing lookback close, use earliest valid close.
-    if base is None:
-        base = next((value for value in closes
-                     if value is not None and value > 0), None)
-    if base is None:
-        return None
-    return -(current / base - 1.0)
+    return -(current / old - 1.0)
 
 
-def recent_mean(closes):
+def recent_mean(history):
     """Average the last up-to-24 non-missing closes."""
-    values = [value for value in closes[-LOOKBACK:] if value is not None]
+    values = usable_closes(history)[-LOOKBACK:]
     if not values:
         return None
     return sum(values) / len(values)
 
 
-def position_value(qty, close, qty_scale, price_scale, quote_scale):
-    """Convert integer quantity and price units into integer quote units."""
-    if qty <= 0 or close is None or close <= 0:
-        return 0
-    denominator = 10 ** (qty_scale + price_scale)
-    if denominator <= 0:
-        return 0
-    return qty * close * (10 ** quote_scale) // denominator
+def read_hello(message):
+    """Read the symbol metadata supplied in the hello message."""
+    result = {}
+    for item in message.get("symbols", []):
+        if isinstance(item, dict) and isinstance(item.get("symbol"), str):
+            result[item["symbol"]] = item
+    return result
+
+
+def update_history(history, symbols, bars):
+    """Append current close or carry forward the last close for each symbol."""
+    current_bars = {}
+    for bar in bars:
+        if isinstance(bar, dict) and isinstance(bar.get("symbol"), str):
+            current_bars[bar["symbol"]] = bar
+    for symbol in symbols:
+        previous = history[symbol][-1] if history[symbol] else None
+        bar = current_bars.get(symbol)
+        if bar is None:
+            history[symbol].append(previous)
+            continue
+        try:
+            close = int(bar.get("c"))
+        except (TypeError, ValueError, OverflowError):
+            close = previous
+        history[symbol].append(close)
+
+
+def account_positions(account, symbols):
+    """Normalize protocol positions by recognized symbol."""
+    result = {}
+    for position in account.get("positions", []):
+        if (isinstance(position, dict)
+                and position.get("symbol") in symbols):
+            result[position["symbol"]] = position
+    return result
+
+
+def make_order(side, symbol, amount, order_number):
+    """Create an order with an incrementing stable client ID."""
+    order = {
+        "side": side,
+        "client_id": "o" + str(order_number),
+        "symbol": symbol,
+        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+    }
+    if side == "buy":
+        order["notional_quote_units"] = str(max(0, amount))
+    else:
+        order["qty"] = str(max(0, amount))
+    return order
 
 
 def main():
-    symbols = {}
-    histories = {}
-    latest = {}
+    """Read newline-delimited messages and emit one reply for each batch."""
+    metadata = {}
+    history = {}
     quote_scale = 0
     min_notional = 0
     warmup_bars = 0
-    batch_count = 0
-    last_rebalance_count = None
-    order_number = 0
     peak_equity = None
-    stopped = False
+    order_number = 1
+    first_rebalance_seq = None
     pending_buys = None
-
-    def new_client_id():
-        nonlocal order_number
-        order_number += 1
-        return "o" + str(order_number)
+    stopped = False
 
     for raw_line in sys.stdin:
         try:
@@ -94,189 +142,136 @@ def main():
         if not isinstance(message, dict):
             continue
 
-        message_type = message.get("type")
-        if message_type == "done":
+        kind = message.get("type")
+        if kind == "done":
             return
-
-        if message_type == "hello":
-            warmup_bars = max(0, integer(message.get("warmup_bars", 0)))
-            capital = mapping(message.get("capital"))
-            quote_scale = max(0, integer(capital.get("quote_scale", 0)))
-            fees = mapping(message.get("fees"))
-            min_notional = max(
-                0, integer(fees.get("min_notional_quote_units", 0))
-            )
-
-            listed_symbols = message.get("symbols", [])
-            if isinstance(listed_symbols, list):
-                for entry in listed_symbols:
-                    entry = mapping(entry)
-                    symbol = entry.get("symbol")
-                    if not isinstance(symbol, str) or not symbol:
-                        continue
-                    symbols[symbol] = {
-                        "qty_scale": max(0, integer(entry.get("qty_scale", 0))),
-                        "price_scale": max(
-                            0, integer(entry.get("price_scale", 0))
-                        ),
-                    }
-                    histories[symbol] = []
-                    latest[symbol] = None
+        if kind == "hello":
+            metadata = read_hello(message)
+            history = {symbol: [] for symbol in metadata}
+            capital = message.get("capital", {})
+            fees = message.get("fees", {})
+            if not isinstance(capital, dict):
+                capital = {}
+            if not isinstance(fees, dict):
+                fees = {}
+            quote_scale = as_int(capital.get("quote_scale"))
+            min_notional = as_int(fees.get("min_notional_quote_units"))
+            warmup_bars = max(0, as_int(message.get("warmup_bars", 0)))
+            continue
+        if kind != "batch":
             continue
 
-        if message_type != "batch":
-            continue
-
-        seq = message.get("seq")
-        batch_count += 1
-
-        # Append the current close for present symbols and carry forward absent ones.
-        seen = set()
+        seq = as_int(message.get("seq"))
+        account = message.get("account", {})
+        if not isinstance(account, dict):
+            account = {}
         bars = message.get("bars", [])
-        if isinstance(bars, list):
-            for raw_bar in bars:
-                bar = mapping(raw_bar)
-                symbol = bar.get("symbol")
-                if symbol not in symbols:
-                    continue
-                parsed_close = integer(bar.get("c"), -1)
-                close = parsed_close if parsed_close >= 0 else None
-                latest[symbol] = close
-                histories[symbol].append(close)
-                seen.add(symbol)
-        for symbol in symbols:
-            if symbol not in seen:
-                histories[symbol].append(latest[symbol])
+        if not isinstance(bars, list):
+            bars = []
+        update_history(history, metadata, bars)
 
-        account = mapping(message.get("account"))
-        equity = max(0, integer(account.get("equity_quote_units", 0)))
-        cash = max(0, integer(account.get("cash_quote_units", 0)))
+        equity = as_int(account.get("equity_quote_units"))
+        cash = max(0, as_int(account.get("cash_quote_units")))
         if peak_equity is None or equity > peak_equity:
             peak_equity = equity
-
-        positions = {}
-        raw_positions = account.get("positions", [])
-        if isinstance(raw_positions, list):
-            for raw_position in raw_positions:
-                position = mapping(raw_position)
-                symbol = position.get("symbol")
-                if symbol in symbols:
-                    positions[symbol] = max(0, integer(position.get("qty", 0)))
-
+        positions = account_positions(account, metadata)
         orders = []
-        held = [symbol for symbol, qty in positions.items() if qty > 0]
 
-        # On crossing the 18% drawdown threshold, liquidate once and stop.
+        # On an 18% drawdown, liquidate once and permanently stop trading.
         if (not stopped and peak_equity is not None and peak_equity > 0
-                and equity * 10000 < peak_equity * 8200 and held):
-            for symbol in sorted(held):
-                orders.append({
-                    "side": "sell",
-                    "client_id": new_client_id(),
-                    "symbol": symbol,
-                    "qty": str(positions[symbol]),
-                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                })
+                and equity * 100 < peak_equity * 82 and positions):
+            for symbol in sorted(positions):
+                qty = as_int(positions[symbol].get("qty"))
+                if qty > 0:
+                    orders.append(
+                        make_order("sell", symbol, qty, order_number)
+                    )
+                    order_number += 1
             stopped = True
             pending_buys = None
 
-        elif stopped:
-            pass
+        if stopped:
+            reply = {"type": "reply", "seq": message.get("seq"),
+                     "orders": orders}
+            print(json.dumps(reply, separators=(",", ":")), flush=True)
+            continue
 
-        # Sell proceeds are never assumed available until a later batch.
-        elif pending_buys is not None:
+        eligible = (
+            seq >= warmup_bars
+            and all(len(history[symbol]) >= 25 for symbol in history)
+        )
+        ranked = []
+        if eligible:
+            for symbol in sorted(metadata):
+                score = score_for(history[symbol])
+                if score is not None:
+                    ranked.append((score, symbol))
+            ranked.sort(key=lambda item: (-item[0], item[1]))
+        chosen = [symbol for _, symbol in ranked[:TOP_K]]
+
+        rebalance = eligible and (
+            first_rebalance_seq is None
+            or (seq - first_rebalance_seq) % REBALANCE_EVERY == 0
+        )
+        do_buys = False
+        if pending_buys is not None:
             chosen = pending_buys
             pending_buys = None
-            append_buys(
-                orders, chosen, positions, latest, symbols,
-                quote_scale, equity, cash, min_notional, new_client_id
-            )
+            do_buys = True
 
-        else:
-            eligible = (
-                integer(seq, -1) >= warmup_bars
-                and all(len(histories[symbol]) >= 25 for symbol in symbols)
-                and (
-                    last_rebalance_count is None
-                    or batch_count - last_rebalance_count >= REBALANCE_EVERY
+        if rebalance and not do_buys:
+            if first_rebalance_seq is None:
+                first_rebalance_seq = seq
+            chosen_set = set(chosen)
+            for symbol in sorted(positions):
+                position = positions[symbol]
+                qty = as_int(position.get("qty"))
+                if qty <= 0:
+                    continue
+                close = history[symbol][-1] if history[symbol] else None
+                value = position_value(
+                    position, close, metadata[symbol], quote_scale
                 )
-            )
-            if eligible:
-                ranked = []
-                for symbol in symbols:
-                    score = score_for(histories[symbol])
-                    if score is not None:
-                        ranked.append((score, symbol))
-                ranked.sort(key=lambda item: (-item[0], item[1]))
-                chosen = [symbol for _, symbol in ranked[:TOP_K]]
-                chosen_set = set(chosen)
-                last_rebalance_count = batch_count
-
-                target = equity * TARGET_BPS // 10000
-                for symbol in sorted(held):
-                    qty = positions[symbol]
-                    if symbol not in chosen_set:
-                        orders.append({
-                            "side": "sell",
-                            "client_id": new_client_id(),
-                            "symbol": symbol,
-                            "qty": str(qty),
-                            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                        })
-                        continue
-
-                    info = symbols[symbol]
-                    value = position_value(
-                        qty, latest[symbol], info["qty_scale"],
-                        info["price_scale"], quote_scale
-                    )
-                    if value > target * 110 // 100 and value > 0:
-                        excess_qty = qty * (value - target) // value
-                        if excess_qty > 0:
-                            orders.append({
-                                "side": "sell",
-                                "client_id": new_client_id(),
-                                "symbol": symbol,
-                                "qty": str(excess_qty),
-                                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                            })
-
-                if orders:
-                    pending_buys = chosen
+                if symbol not in chosen_set:
+                    sell_qty = qty
                 else:
-                    append_buys(
-                        orders, chosen, positions, latest, symbols,
-                        quote_scale, equity, cash, min_notional, new_client_id
+                    target = max(0, equity) * TARGET_BPS // 10000
+                    if value <= 0 or value * 10 <= target * 11:
+                        continue
+                    sell_qty = qty * (value - target) // value
+                if sell_qty > 0:
+                    orders.append(
+                        make_order("sell", symbol, sell_qty, order_number)
                     )
+                    order_number += 1
 
-        reply = {"type": "reply", "seq": seq, "orders": orders}
-        sys.stdout.write(json.dumps(reply, separators=(",", ":")) + "\n")
-        sys.stdout.flush()
+            if orders:
+                pending_buys = chosen
+            else:
+                do_buys = True
 
+        if do_buys:
+            for symbol in chosen:
+                if symbol not in metadata:
+                    continue
+                target = max(0, equity) * TARGET_BPS // 10000
+                position = positions.get(symbol, {})
+                close = history[symbol][-1] if history[symbol] else None
+                value = position_value(
+                    position, close, metadata[symbol], quote_scale
+                )
+                deficit = max(0, target - value)
+                amount = min(deficit, cash)
+                if amount > 0 and amount >= min_notional:
+                    orders.append(
+                        make_order("buy", symbol, amount, order_number)
+                    )
+                    order_number += 1
+                    cash -= amount
 
-def append_buys(orders, chosen, positions, latest, symbols, quote_scale,
-                equity, cash, min_notional, new_client_id):
-    """Buy affordable target deficits, tracking available cash across orders."""
-    target = equity * TARGET_BPS // 10000
-    cash_remaining = cash
-    for symbol in sorted(chosen):
-        info = symbols[symbol]
-        value = position_value(
-            positions.get(symbol, 0), latest.get(symbol),
-            info["qty_scale"], info["price_scale"], quote_scale
-        )
-        deficit = target - value
-        amount = min(deficit, cash_remaining)
-        if amount <= 0 or amount < min_notional:
-            continue
-        orders.append({
-            "side": "buy",
-            "client_id": new_client_id(),
-            "symbol": symbol,
-            "notional_quote_units": str(amount),
-            "max_slippage_bps": MAX_SLIPPAGE_BPS,
-        })
-        cash_remaining -= amount
+        reply = {"type": "reply", "seq": message.get("seq"),
+                 "orders": orders}
+        print(json.dumps(reply, separators=(",", ":")), flush=True)
 
 
 if __name__ == "__main__":
